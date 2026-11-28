@@ -11,7 +11,7 @@ on:
 
 permissions:
   contents: read
-  packages: write
+  id-token: write  # OIDC token for NuGet trusted publishing (no long-lived API key)
 
 jobs:
   publish:
@@ -58,5 +58,13 @@ jobs:
       - name: List packages
         run: ls -la ./nupkgs/
 
+      # Trusted publishing: exchanges the GitHub OIDC token for a short-lived (1 h) API key.
+      # Requires a policy on nuget.org (owner daniilvaino, repo Deflux, workflow publish-nuget.yml).
+      - name: NuGet login (OIDC → temp API key)
+        uses: NuGet/login@v1
+        id: login
+        with:
+          user: daniilvaino  # nuget.org profile name, not email
+
       - name: Push to NuGet.org
-        run: dotnet nuget push ./nupkgs/*.nupkg --api-key ${{ secrets.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
+        run: dotnet nuget push ./nupkgs/*.nupkg --api-key ${{ steps.login.outputs.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
