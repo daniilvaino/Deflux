@@ -1,6 +1,7 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
-using System.Text;
+using System.Text.Unicode;
 using Deflux.Core.Exceptions;
 
 namespace Deflux.Core.Xml;
@@ -82,17 +83,22 @@ internal struct AttributeEntry
 /// </summary>
 internal class MinimalXmlParser
 {
-    private readonly StringBuilder _buffer = new();
-    private readonly StringBuilder _nameBuffer = new();
-    private readonly StringBuilder _valueBuffer = new();
+    // Stop sets for bulk scanning: everything between stops is consumed as one span.
+    private static readonly SearchValues<char> TextStops = SearchValues.Create("<&");
+    private static readonly SearchValues<char> TagNameStops = SearchValues.Create(" \t\r\n/>");
+    private static readonly SearchValues<char> AttrNameStops = SearchValues.Create("= \t\r\n>/");
+    private static readonly SearchValues<char> EndTagNameStops = SearchValues.Create(" \t\r\n>");
+
+    private readonly CharBuffer _buffer = new(256);
+    private readonly CharBuffer _nameBuffer = new();
+    private readonly CharBuffer _valueBuffer = new(128);
+    private readonly NameTable _names = new();
     private readonly List<ElementFrame> _elementStack = new();
     private readonly List<NamespaceBinding> _namespaceBindings = new();
     private readonly List<AttributeEntry> _attributes = new();
 
-    // Feed buffer — raw bytes not yet consumed
+    // Staging buffer, used only when a multi-byte char straddles two feeds
     private byte[] _feedBuffer = new byte[16384];
-    private int _feedStart;
-    private int _feedEnd;
 
     // Incomplete UTF-8 sequence
     private readonly byte[] _incompleteUtf8 = new byte[4];
@@ -128,9 +134,25 @@ internal class MinimalXmlParser
     private int _commentDashCount;
     private int _cdataBracketCount;
     private int _cdataHeaderIndex; // how many chars of "[CDATA[" consumed
-    private readonly StringBuilder _entityBuffer = new();
+    private readonly CharBuffer _entityBuffer = new(16);
+    private bool _discardAttrValue; // current attribute value is not materialized (skip mode)
+    private bool _piSawQuestion;    // last PI body char was '?'
+    // Current attribute's name, resolved as soon as the name ends (null local = not resolved, skip mode)
+    private string? _attrPrefix;
+    private string? _attrLocal;
+    private bool _attrIsXmlns;
 
     // ── Public API ──
+
+    /// <summary>
+    /// Skip mode: the caller is discarding the current subtree (SkipChildren and friends).
+    /// Structure is tracked exactly as usual — depth, element stack, namespace scopes,
+    /// line/column and the char position all advance identically, so checkpoints taken after
+    /// the skip are byte-identical — but text and attribute values are not materialized:
+    /// Text nodes carry an empty value and only xmlns declarations are kept as attributes.
+    /// Toggle only on a node boundary.
+    /// </summary>
+    public bool SkipContent { get; set; }
 
     public XmlNodeKind NodeKind => _nodeKind;
     public string LocalName => _localName ?? "";
@@ -164,31 +186,24 @@ internal class MinimalXmlParser
     /// </summary>
     public void Feed(ReadOnlySpan<byte> data)
     {
-        // Ensure feed buffer capacity
-        int needed = _feedEnd - _feedStart + data.Length;
-        if (needed > _feedBuffer.Length)
+        if (data.IsEmpty)
+            return;
+
+        if (_incompleteUtf8Len == 0)
         {
-            int newSize = Math.Max(_feedBuffer.Length * 2, needed);
-            byte[] newBuf = new byte[newSize];
-            int existing = _feedEnd - _feedStart;
-            if (existing > 0)
-                Array.Copy(_feedBuffer, _feedStart, newBuf, 0, existing);
-            _feedBuffer = newBuf;
-            _feedStart = 0;
-            _feedEnd = existing;
-        }
-        else if (_feedStart > 0)
-        {
-            int existing = _feedEnd - _feedStart;
-            Array.Copy(_feedBuffer, _feedStart, _feedBuffer, 0, existing);
-            _feedStart = 0;
-            _feedEnd = existing;
+            // Common case: decode straight from the caller's buffer, no staging copy.
+            DecodeUtf8(data);
+            return;
         }
 
-        data.CopyTo(_feedBuffer.AsSpan(_feedEnd));
-        _feedEnd += data.Length;
-
-        DecodeUtf8();
+        // A multi-byte char straddles the previous feed boundary: prepend its carried bytes.
+        int total = _incompleteUtf8Len + data.Length;
+        if (_feedBuffer.Length < total)
+            _feedBuffer = new byte[Math.Max(_feedBuffer.Length * 2, total)];
+        _incompleteUtf8.AsSpan(0, _incompleteUtf8Len).CopyTo(_feedBuffer);
+        data.CopyTo(_feedBuffer.AsSpan(_incompleteUtf8Len));
+        _incompleteUtf8Len = 0;
+        DecodeUtf8(_feedBuffer.AsSpan(0, total));
     }
 
     /// <summary>
@@ -200,7 +215,8 @@ internal class MinimalXmlParser
             throw new XmlParseException("Incomplete UTF-8 sequence at end of input");
 
         // Allow InText at EOF — flush remaining text as a Text node
-        if (State == ParseState.InText && _buffer.Length > 0)
+        // (in skip mode text is not accumulated, so the buffer is empty by design).
+        if (State == ParseState.InText && (_buffer.Length > 0 || SkipContent))
         {
             // There's pending text — it will be flushed on the next Read()
             // Mark as Done after that flush
@@ -270,16 +286,16 @@ internal class MinimalXmlParser
 
     // ── UTF-8 decoding ──
 
-    private void DecodeUtf8()
+    /// <summary>
+    /// Decodes <paramref name="src"/> into the char buffer (vectorized). Invalid sequences become
+    /// U+FFFD; an incomplete sequence at the very end is carried over to the next Feed().
+    /// </summary>
+    private void DecodeUtf8(ReadOnlySpan<byte> src)
     {
-        int i = _feedStart;
-        int end = _feedEnd;
-        int charPos = _charEnd;
-
-        // Ensure char buffer capacity
-        int maxChars = end - i + _incompleteUtf8Len;
+        // Every UTF-8 byte yields at most one UTF-16 char, so src.Length chars always suffice.
+        int maxChars = src.Length;
         int existing = _charEnd - _charStart;
-        if (charPos + maxChars > _charBuffer.Length)
+        if (_charEnd + maxChars > _charBuffer.Length)
         {
             // Try compact first
             if (_charStart > 0)
@@ -287,11 +303,10 @@ internal class MinimalXmlParser
                 Array.Copy(_charBuffer, _charStart, _charBuffer, 0, existing);
                 _charStart = 0;
                 _charEnd = existing;
-                charPos = existing;
             }
 
             // If still not enough, grow
-            if (charPos + maxChars > _charBuffer.Length)
+            if (_charEnd + maxChars > _charBuffer.Length)
             {
                 int newSize = Math.Max(_charBuffer.Length * 2, existing + maxChars);
                 char[] newBuf = new char[newSize];
@@ -299,101 +314,19 @@ internal class MinimalXmlParser
                 _charBuffer = newBuf;
                 _charStart = 0;
                 _charEnd = existing;
-                charPos = existing;
             }
         }
 
-        // Handle incomplete UTF-8 from previous feed
-        if (_incompleteUtf8Len > 0 && i < end)
-        {
-            while (_incompleteUtf8Len < 4 && i < end)
-            {
-                byte b = _feedBuffer[i];
-                if ((b & 0xC0) != 0x80)
-                    break; // Not a continuation byte
-                _incompleteUtf8[_incompleteUtf8Len++] = b;
-                i++;
+        Utf8.ToUtf16(src, _charBuffer.AsSpan(_charEnd), out int bytesRead, out int charsWritten,
+            replaceInvalidSequences: true, isFinalBlock: false);
+        _charEnd += charsWritten;
 
-                int seqLen = GetUtf8SeqLen(_incompleteUtf8[0]);
-                if (_incompleteUtf8Len == seqLen)
-                {
-                    int cp = DecodeUtf8Codepoint(_incompleteUtf8, _incompleteUtf8Len);
-                    charPos = AppendCodepoint(cp, charPos);
-                    _incompleteUtf8Len = 0;
-                    break;
-                }
-            }
+        int rest = src.Length - bytesRead; // only an incomplete trailing sequence (1..3 bytes)
+        if (rest > 0)
+        {
+            src.Slice(bytesRead).CopyTo(_incompleteUtf8);
+            _incompleteUtf8Len = rest;
         }
-
-        while (i < end)
-        {
-            byte b = _feedBuffer[i];
-            if (b < 0x80)
-            {
-                _charBuffer[charPos++] = (char)b;
-                i++;
-            }
-            else
-            {
-                int seqLen = GetUtf8SeqLen(b);
-                if (i + seqLen > end)
-                {
-                    // Incomplete — save for next feed
-                    _incompleteUtf8Len = end - i;
-                    Array.Copy(_feedBuffer, i, _incompleteUtf8, 0, _incompleteUtf8Len);
-                    i = end;
-                    break;
-                }
-                int cp = DecodeUtf8Codepoint(_feedBuffer, i, seqLen);
-                charPos = AppendCodepoint(cp, charPos);
-                i += seqLen;
-            }
-        }
-
-        _feedStart = i;
-        _charEnd = charPos;
-    }
-
-    private int AppendCodepoint(int cp, int charPos)
-    {
-        if (cp <= 0xFFFF)
-        {
-            _charBuffer[charPos++] = (char)cp;
-        }
-        else
-        {
-            // Surrogate pair
-            cp -= 0x10000;
-            _charBuffer[charPos++] = (char)(0xD800 + (cp >> 10));
-            _charBuffer[charPos++] = (char)(0xDC00 + (cp & 0x3FF));
-        }
-        return charPos;
-    }
-
-    private static int GetUtf8SeqLen(byte first)
-    {
-        if ((first & 0x80) == 0) return 1;
-        if ((first & 0xE0) == 0xC0) return 2;
-        if ((first & 0xF0) == 0xE0) return 3;
-        if ((first & 0xF8) == 0xF0) return 4;
-        return 1; // Invalid — will produce replacement
-    }
-
-    private static int DecodeUtf8Codepoint(byte[] buf, int len)
-    {
-        return DecodeUtf8Codepoint(buf, 0, len);
-    }
-
-    private static int DecodeUtf8Codepoint(byte[] buf, int offset, int len)
-    {
-        return len switch
-        {
-            2 => ((buf[offset] & 0x1F) << 6) | (buf[offset + 1] & 0x3F),
-            3 => ((buf[offset] & 0x0F) << 12) | ((buf[offset + 1] & 0x3F) << 6) | (buf[offset + 2] & 0x3F),
-            4 => ((buf[offset] & 0x07) << 18) | ((buf[offset + 1] & 0x3F) << 12) |
-                 ((buf[offset + 2] & 0x3F) << 6) | (buf[offset + 3] & 0x3F),
-            _ => 0xFFFD // replacement
-        };
     }
 
     // ── BOM ──
@@ -419,6 +352,35 @@ internal class MinimalXmlParser
         if (c == '\n') { _lineNumber++; _columnNumber = 1; }
         else _columnNumber++;
         return c;
+    }
+
+    private ReadOnlySpan<char> AvailableChars => new(_charBuffer, _charStart, _charEnd - _charStart);
+
+    /// <summary>
+    /// Consumes <paramref name="count"/> chars at once. Line/column end up exactly as if
+    /// ReadChar() had been called for each of them (both are part of the checkpoint).
+    /// </summary>
+    private void Consume(int count)
+    {
+        var span = new ReadOnlySpan<char>(_charBuffer, _charStart, count);
+        int lastNewline = span.LastIndexOf('\n');
+        if (lastNewline < 0)
+        {
+            _columnNumber += count;
+        }
+        else
+        {
+            _lineNumber += span.Count('\n');
+            _columnNumber = count - lastNewline;
+        }
+        _charStart += count;
+    }
+
+    /// <summary>Consume for spans known to contain no '\n' (names: their stop sets include it).</summary>
+    private void ConsumeNoNewline(int count)
+    {
+        _columnNumber += count;
+        _charStart += count;
     }
 
     private bool TryPeekChar(out char c)
@@ -520,75 +482,102 @@ internal class MinimalXmlParser
 
     private bool ParseText()
     {
-        while (CharsAvailable > 0)
+        while (true)
         {
-            char c = PeekChar();
-            if (c == '<')
+            var span = AvailableChars;
+            int idx = span.IndexOfAny(TextStops);
+            if (idx < 0)
             {
-                // End of text
-                string text = _buffer.ToString();
+                if (!SkipContent)
+                    _buffer.Append(span);
+                Consume(span.Length);
+                // If we're at EOF with pending text, flush it
+                // (FeedEof sets State to InText if there's pending text)
+                return false;
+            }
+
+            if (span[idx] == '<')
+            {
+                // End of text. Usual case — the whole text is in the char buffer — makes the
+                // string straight from it, without going through _buffer.
+                if (SkipContent)
+                    _value = string.Empty;
+                else if (_buffer.Length == 0)
+                    _value = idx == 0 ? string.Empty : new string(span.Slice(0, idx));
+                else
+                {
+                    _buffer.Append(span.Slice(0, idx));
+                    _value = _buffer.ToString();
+                }
                 _buffer.Clear();
+                Consume(idx);
                 State = ParseState.BeforeMarkup;
                 _nodeKind = XmlNodeKind.Text;
                 _nodeDepth = _depth;
-                _value = text;
                 return true;
             }
-            else if (c == '&')
-            {
-                ReadChar();
-                _entityBuffer.Clear();
-                State = ParseState.InTextEntityRef;
-                return ParseTextEntityRef();
-            }
-            else
-            {
-                _buffer.Append(ReadChar());
-            }
-        }
 
-        // If we're at EOF with pending text, flush it
-        // (FeedEof sets State to InText if there's pending text)
-        return false;
+            // '&': entity reference. Handled in the loop (not by mutual recursion) so a text
+            // with thousands of entities does not grow the stack.
+            if (!SkipContent)
+                _buffer.Append(span.Slice(0, idx));
+            Consume(idx + 1); // text + '&'
+            _entityBuffer.Clear();
+            State = ParseState.InTextEntityRef;
+            if (!ReadEntity(SkipContent ? null : _buffer))
+                return false; // need more data, State stays InTextEntityRef
+            State = ParseState.InText;
+        }
     }
 
     private bool ParseTextEntityRef()
     {
+        if (!ReadEntity(SkipContent ? null : _buffer))
+            return false; // need more data, State stays InTextEntityRef
+        State = ParseState.InText;
+        return ParseText();
+    }
+
+    /// <summary>
+    /// Reads the rest of an entity reference (after '&amp;') up to and including ';' and appends
+    /// its expansion to <paramref name="sink"/>. Unknown entities throw even when the
+    /// expansion is dropped (skip mode), so validation does not depend on the mode.
+    /// </summary>
+    private bool ReadEntity(CharBuffer? sink)
+    {
         while (CharsAvailable > 0)
         {
-            char c = PeekChar();
+            char c = ReadChar();
             if (c == ';')
             {
-                ReadChar();
-                string entity = _entityBuffer.ToString();
-                _buffer.Append(ResolveEntity(entity));
-                State = ParseState.InText;
-                return ParseText();
+                string expansion = ResolveEntity(_entityBuffer.Span);
+                sink?.Append(expansion);
+                return true;
             }
-            _entityBuffer.Append(ReadChar());
+            _entityBuffer.Append(c);
             if (_entityBuffer.Length > 10)
                 throw new XmlParseException($"Entity reference too long: &{_entityBuffer}");
         }
-        return false; // need more data, State stays InTextEntityRef
+        return false;
     }
 
-    private static string ResolveEntity(string name)
+    private static string ResolveEntity(ReadOnlySpan<char> name)
     {
-        if (name == "amp") return "&";
-        if (name == "lt") return "<";
-        if (name == "gt") return ">";
-        if (name == "quot") return "\"";
-        if (name == "apos") return "'";
+        if (name.SequenceEqual("amp")) return "&";
+        if (name.SequenceEqual("lt")) return "<";
+        if (name.SequenceEqual("gt")) return ">";
+        if (name.SequenceEqual("quot")) return "\"";
+        if (name.SequenceEqual("apos")) return "'";
         if (name.Length > 1 && name[0] == '#')
         {
             int cp;
             if (name[1] == 'x')
-                cp = Convert.ToInt32(name.Substring(2), 16);
+                cp = Convert.ToInt32(name.Slice(2).ToString(), 16);
             else
-                cp = int.Parse(name.Substring(1));
+                cp = int.Parse(name.Slice(1).ToString());
             return char.ConvertFromUtf32(cp);
         }
-        throw new XmlParseException($"Unknown entity: &{name};");
+        throw new XmlParseException($"Unknown entity: &{name.ToString()};");
     }
 
     // ── After '<' ──
@@ -632,22 +621,33 @@ internal class MinimalXmlParser
 
     private bool ParseStartTagName()
     {
-        while (CharsAvailable > 0)
+        var span = AvailableChars;
+        int idx = span.IndexOfAny(TagNameStops);
+        if (idx < 0)
         {
-            char c = PeekChar();
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '/' || c == '>')
-            {
-                if (_nameBuffer.Length == 0)
-                    throw new XmlParseException("Empty element name");
-                // Tag name complete, move to body
-                string fullName = _nameBuffer.ToString();
-                SplitName(fullName, out _pendingTagPrefix, out _pendingTagLocalName);
-                State = ParseState.InStartTagBody;
-                return ParseStartTagBody();
-            }
-            _nameBuffer.Append(ReadChar());
+            _nameBuffer.Append(span);
+            ConsumeNoNewline(span.Length);
+            return false; // need more data, State stays InStartTagName
         }
-        return false; // need more data, State stays InStartTagName
+
+        // Name entirely in the char buffer (usual) → look it up in place, no copy.
+        ReadOnlySpan<char> name;
+        if (_nameBuffer.Length == 0)
+            name = span.Slice(0, idx);
+        else
+        {
+            _nameBuffer.Append(span.Slice(0, idx));
+            name = _nameBuffer.Span;
+        }
+
+        if (name.IsEmpty)
+            throw new XmlParseException("Empty element name");
+        // Tag name complete, move to body
+        _names.Get(name, out _pendingTagPrefix, out string localName);
+        _pendingTagLocalName = localName;
+        ConsumeNoNewline(idx);
+        State = ParseState.InStartTagBody;
+        return ParseStartTagBody();
     }
 
     // ── Start tag body (attributes, '>', '/>') ──
@@ -698,37 +698,58 @@ internal class MinimalXmlParser
 
     private bool ParseAttrName()
     {
-        while (CharsAvailable > 0)
+        var span = AvailableChars;
+        int idx = span.IndexOfAny(AttrNameStops);
+        if (idx < 0)
         {
-            char c = PeekChar();
-            if (c == '=' || IsWhitespace(c))
-            {
-                if (_nameBuffer.Length == 0)
-                    throw new XmlParseException("Empty attribute name");
-                State = ParseState.InAttrEquals;
-                return ParseAttrEquals();
-            }
-            if (c == '>' || c == '/')
-            {
-                // Safety: we hit tag close while parsing attr name.
-                // This means no '=' follows — treat accumulated text as if
-                // we're back in the tag body (attribute-less tag end).
-                // Push name back conceptually — but since we can't unread,
-                // handle the close directly.
-                if (_nameBuffer.Length == 0)
-                {
-                    // No attr name accumulated — just go back to tag body
-                    State = ParseState.InStartTagBody;
-                    return ParseStartTagBody();
-                }
-                // Had partial attr name but hit '>' — malformed, but handle gracefully
-                State = ParseState.InStartTagBody;
-                return ParseStartTagBody();
-            }
-            _nameBuffer.Append(ReadChar());
+            _nameBuffer.Append(span);
+            ConsumeNoNewline(span.Length);
+            return false; // State stays InAttrName
         }
-        return false; // State stays InAttrName
+
+        char c = span[idx];
+        if (c == '>' || c == '/')
+        {
+            // Safety: we hit tag close while parsing attr name.
+            // This means no '=' follows — treat accumulated text as if
+            // we're back in the tag body (attribute-less tag end).
+            // Had partial attr name but hit '>' — malformed, but handle gracefully.
+            ConsumeNoNewline(idx);
+            State = ParseState.InStartTagBody;
+            return ParseStartTagBody();
+        }
+
+        // '=' or whitespace: name complete
+        ReadOnlySpan<char> name;
+        if (_nameBuffer.Length == 0)
+            name = span.Slice(0, idx);
+        else
+        {
+            _nameBuffer.Append(span.Slice(0, idx));
+            name = _nameBuffer.Span;
+        }
+        if (name.IsEmpty)
+            throw new XmlParseException("Empty attribute name");
+
+        _attrIsXmlns = IsXmlnsName(name);
+        if (!SkipContent || _attrIsXmlns)
+        {
+            _names.Get(name, out _attrPrefix, out string attrLocal);
+            _attrLocal = attrLocal;
+        }
+        else
+        {
+            // Skip mode: the attribute will be dropped, its name is never needed.
+            _attrPrefix = null;
+            _attrLocal = null;
+        }
+        ConsumeNoNewline(idx);
+        State = ParseState.InAttrEquals;
+        return ParseAttrEquals();
     }
+
+    private string AttrDisplayName =>
+        _attrLocal == null ? "" : _attrPrefix != null ? _attrPrefix + ":" + _attrLocal : _attrLocal;
 
     private bool ParseAttrEquals()
     {
@@ -738,7 +759,7 @@ internal class MinimalXmlParser
         if (CharsAvailable == 0) return false; // State stays InAttrEquals
 
         if (PeekChar() != '=')
-            throw new XmlParseException($"Expected '=' in attribute, got '{PeekChar()}' (U+{(int)PeekChar():X4}) after attr name '{_nameBuffer}' in tag '{_pendingTagLocalName}' at line {_lineNumber}:{_columnNumber}");
+            throw new XmlParseException($"Expected '=' in attribute, got '{PeekChar()}' (U+{(int)PeekChar():X4}) after attr name '{AttrDisplayName}' in tag '{_pendingTagLocalName}' at line {_lineNumber}:{_columnNumber}");
         ReadChar();
         State = ParseState.InAttrValueStart;
         return ParseAttrValueStart();
@@ -757,64 +778,74 @@ internal class MinimalXmlParser
         ReadChar();
         _attrQuoteChar = quote;
         _valueBuffer.Clear();
+        // In skip mode only namespace declarations matter: they change prefix resolution
+        // for the rest of the subtree and must stay exact.
+        _discardAttrValue = SkipContent && !_attrIsXmlns;
         State = ParseState.InAttrValue;
         return ParseAttrValue();
     }
 
+    private static bool IsXmlnsName(ReadOnlySpan<char> name) =>
+        name.StartsWith("xmlns") && (name.Length == 5 || name[5] == ':');
+
     private bool ParseAttrValue()
     {
-        while (CharsAvailable > 0)
+        while (true)
         {
-            char c = PeekChar();
-            if (c == _attrQuoteChar)
+            var span = AvailableChars;
+            int idx = span.IndexOfAny(_attrQuoteChar, '&');
+            if (idx < 0)
             {
-                ReadChar();
+                if (!_discardAttrValue)
+                    _valueBuffer.Append(span);
+                Consume(span.Length);
+                return false; // State stays InAttrValue
+            }
+
+            if (span[idx] == _attrQuoteChar)
+            {
                 // Attribute complete
-                string attrFullName = _nameBuffer.ToString();
-                string attrValue = _valueBuffer.ToString();
-                SplitName(attrFullName, out string? attrPrefix, out string attrLocal);
-                _attributes.Add(new AttributeEntry
+                if (!_discardAttrValue)
                 {
-                    LocalName = attrLocal,
-                    Prefix = attrPrefix,
-                    Value = attrValue
-                });
+                    string value;
+                    if (_valueBuffer.Length == 0)
+                        value = idx == 0 ? string.Empty : new string(span.Slice(0, idx));
+                    else
+                    {
+                        _valueBuffer.Append(span.Slice(0, idx));
+                        value = _valueBuffer.ToString();
+                    }
+                    _attributes.Add(new AttributeEntry
+                    {
+                        LocalName = _attrLocal!,
+                        Prefix = _attrPrefix,
+                        Value = value
+                    });
+                }
+                Consume(idx + 1); // value + closing quote
                 // Back to tag body for more attrs or close
                 State = ParseState.InStartTagBody;
                 return ParseStartTagBody();
             }
-            else if (c == '&')
-            {
-                ReadChar();
-                _entityBuffer.Clear();
-                State = ParseState.InAttrEntityRef;
-                return ParseAttrEntityRef();
-            }
-            else
-            {
-                _valueBuffer.Append(ReadChar());
-            }
+
+            // '&': entity reference, handled in the loop (no mutual recursion).
+            if (!_discardAttrValue)
+                _valueBuffer.Append(span.Slice(0, idx));
+            Consume(idx + 1); // value + '&'
+            _entityBuffer.Clear();
+            State = ParseState.InAttrEntityRef;
+            if (!ReadEntity(_discardAttrValue ? null : _valueBuffer))
+                return false; // State stays InAttrEntityRef
+            State = ParseState.InAttrValue;
         }
-        return false; // State stays InAttrValue
     }
 
     private bool ParseAttrEntityRef()
     {
-        while (CharsAvailable > 0)
-        {
-            char c = PeekChar();
-            if (c == ';')
-            {
-                ReadChar();
-                _valueBuffer.Append(ResolveEntity(_entityBuffer.ToString()));
-                State = ParseState.InAttrValue;
-                return ParseAttrValue();
-            }
-            _entityBuffer.Append(ReadChar());
-            if (_entityBuffer.Length > 10)
-                throw new XmlParseException($"Entity reference too long: &{_entityBuffer}");
-        }
-        return false; // State stays InAttrEntityRef
+        if (!ReadEntity(_discardAttrValue ? null : _valueBuffer))
+            return false; // State stays InAttrEntityRef
+        State = ParseState.InAttrValue;
+        return ParseAttrValue();
     }
 
     // ── Emit start tag ──
@@ -886,22 +917,31 @@ internal class MinimalXmlParser
 
     private bool ParseEndTagName()
     {
-        while (CharsAvailable > 0)
+        var span = AvailableChars;
+        int idx = span.IndexOfAny(EndTagNameStops);
+        if (idx < 0)
         {
-            char c = PeekChar();
-            if (c == '>')
-            {
-                return FinishEndTag();
-            }
-            if (IsWhitespace(c))
-            {
-                // Whitespace after tag name — skip trailing
-                State = ParseState.InEndTagTrailing;
-                return ParseEndTagTrailing();
-            }
-            _nameBuffer.Append(ReadChar());
+            _nameBuffer.Append(span);
+            ConsumeNoNewline(span.Length);
+            return false; // State stays InEndTagName
         }
-        return false; // State stays InEndTagName
+
+        bool close = span[idx] == '>';
+        if (close && _nameBuffer.Length == 0)
+        {
+            // Usual case: compare the name in place, no copy.
+            ConsumeNoNewline(idx);
+            return FinishEndTag(span.Slice(0, idx));
+        }
+
+        _nameBuffer.Append(span.Slice(0, idx));
+        ConsumeNoNewline(idx);
+        if (close)
+            return FinishEndTag(_nameBuffer.Span);
+
+        // Whitespace after tag name — skip trailing
+        State = ParseState.InEndTagTrailing;
+        return ParseEndTagTrailing();
     }
 
     private bool ParseEndTagTrailing()
@@ -916,14 +956,15 @@ internal class MinimalXmlParser
             }
             if (c == '>')
             {
-                return FinishEndTag();
+                return FinishEndTag(_nameBuffer.Span);
             }
             throw new XmlParseException($"Unexpected character in end tag: '{c}'");
         }
         return false; // State stays InEndTagTrailing
     }
 
-    private bool FinishEndTag()
+    /// <param name="endTagFull">End tag name — a view into the char buffer or _nameBuffer.</param>
+    private bool FinishEndTag(ReadOnlySpan<char> endTagFull)
     {
         ReadChar(); // consume '>'
 
@@ -934,11 +975,10 @@ internal class MinimalXmlParser
         var frame = _elementStack[_elementStack.Count - 1];
         _elementStack.RemoveAt(_elementStack.Count - 1);
 
-        string endTagFull = _nameBuffer.ToString();
         int colonPos = endTagFull.IndexOf(':');
-        string endLocalName = colonPos >= 0 ? endTagFull.Substring(colonPos + 1) : endTagFull;
-        if (endLocalName != frame.LocalName)
-            throw new XmlParseException($"End tag '</{endTagFull}>' does not match start tag '<{(frame.Prefix != null ? frame.Prefix + ":" : "")}{frame.LocalName}>'");
+        var endLocalName = colonPos >= 0 ? endTagFull.Slice(colonPos + 1) : endTagFull;
+        if (!endLocalName.SequenceEqual(frame.LocalName))
+            throw new XmlParseException($"End tag '</{endTagFull.ToString()}>' does not match start tag '<{(frame.Prefix != null ? frame.Prefix + ":" : "")}{frame.LocalName}>'");
 
         _nodeKind = XmlNodeKind.EndElement;
         _nodeDepth = _depth;
@@ -1080,6 +1120,7 @@ internal class MinimalXmlParser
             char c = PeekChar();
             if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '?')
             {
+                _piSawQuestion = false;
                 State = ParseState.InPIBody;
                 return ParsePIBody();
             }
@@ -1093,10 +1134,12 @@ internal class MinimalXmlParser
         while (CharsAvailable > 0)
         {
             char c = ReadChar();
-            if (c == '?' && CharsAvailable > 0 && PeekChar() == '>')
+            // The '?' is remembered across feeds: "?>" split between two chunks must still close the PI.
+            bool closes = _piSawQuestion && c == '>';
+            _piSawQuestion = c == '?';
+            if (closes)
             {
-                ReadChar(); // '>'
-                if (_nameBuffer.ToString() == "xml")
+                if (_nameBuffer.Span.SequenceEqual("xml"))
                     _xmlDeclParsed = true;
                 State = ParseState.BeforeMarkup;
                 return TryParseNext();
@@ -1126,23 +1169,6 @@ internal class MinimalXmlParser
                _namespaceBindings[_namespaceBindings.Count - 1].ScopeDepth >= depth)
         {
             _namespaceBindings.RemoveAt(_namespaceBindings.Count - 1);
-        }
-    }
-
-    // ── Helpers ──
-
-    private static void SplitName(string fullName, out string? prefix, out string localName)
-    {
-        int colon = fullName.IndexOf(':');
-        if (colon >= 0)
-        {
-            prefix = fullName.Substring(0, colon);
-            localName = fullName.Substring(colon + 1);
-        }
-        else
-        {
-            prefix = null;
-            localName = fullName;
         }
     }
 
@@ -1232,8 +1258,6 @@ internal class MinimalXmlParser
         // Reset transient parse state
         _charStart = 0;
         _charEnd = 0;
-        _feedStart = 0;
-        _feedEnd = 0;
         _entityBuffer.Clear();
         _emitEndForEmpty = state.EmitEndForEmpty;
         _nodeKind = XmlNodeKind.None;

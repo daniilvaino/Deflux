@@ -65,6 +65,27 @@ public class CheckpointableXmlReader : IDisposable, ICheckpointable
     public string? GetAttribute(string localName) => _parser.GetAttribute(localName);
     public string? GetAttribute(string localName, string ns) => _parser.GetAttribute(localName, ns);
 
+    /// <summary>
+    /// Checked every time the reader needs more input (each ~8 KB of decompressed XML), so a
+    /// long Read()/Skip loop stops promptly with <see cref="OperationCanceledException"/>.
+    /// After a cancellation the reader position is undefined: dispose it or restore a checkpoint.
+    /// </summary>
+    public CancellationToken CancellationToken { get; set; }
+
+    /// <summary>
+    /// Fraction of the compressed entry consumed so far (0..1). Cheap — suitable for progress UI.
+    /// </summary>
+    public double Progress
+    {
+        get
+        {
+            long total = _entry.CompressedSize;
+            if (total <= 0) return 0;
+            long done = _inflater?.TotalBytesFeeded ?? _entryStream.Position;
+            return Math.Clamp((double)done / total, 0, 1);
+        }
+    }
+
     private void ThrowIfDisposed()
     {
         if (_disposed) throw new ObjectDisposedException(nameof(CheckpointableXmlReader));
@@ -90,6 +111,8 @@ public class CheckpointableXmlReader : IDisposable, ICheckpointable
 
     private bool FeedParser()
     {
+        CancellationToken.ThrowIfCancellationRequested();
+
         if (_inflateBufferPos < _inflateBufferLen)
         {
             int remaining = _inflateBufferLen - _inflateBufferPos;
@@ -147,24 +170,45 @@ public class CheckpointableXmlReader : IDisposable, ICheckpointable
         return false;
     }
 
+    // SkipToEndElement / SkipChildren look only at node kinds and depths of the skipped nodes,
+    // so the parser runs in skip mode meanwhile: structure (depth, element stack, namespaces,
+    // position) is tracked exactly, but skipped text and attribute values are never turned
+    // into strings — the bulk of the work when skipping a large sheet.
+
     public bool SkipToEndElement()
     {
         int targetDepth = Depth;
-        while (Read())
+        _parser.SkipContent = true;
+        try
         {
-            if (NodeKind == XmlNodeKind.EndElement && Depth == targetDepth)
-                return true;
+            while (Read())
+            {
+                if (NodeKind == XmlNodeKind.EndElement && Depth == targetDepth)
+                    return true;
+            }
+            return false;
         }
-        return false;
+        finally
+        {
+            _parser.SkipContent = false;
+        }
     }
 
     public void SkipChildren()
     {
         int startDepth = Depth;
-        while (Read())
+        _parser.SkipContent = true;
+        try
         {
-            if (NodeKind == XmlNodeKind.EndElement && Depth == startDepth)
-                return;
+            while (Read())
+            {
+                if (NodeKind == XmlNodeKind.EndElement && Depth == startDepth)
+                    return;
+            }
+        }
+        finally
+        {
+            _parser.SkipContent = false;
         }
     }
 

@@ -52,13 +52,28 @@ public class OdsReader : IDisposable, ICheckpointable
     /// Can also be called standalone to get checkpoints without opening any sheet.
     /// </summary>
     public IReadOnlyList<SheetInfo> ScanSheets(Action<int, string>? onSheetFound = null)
+        => ScanSheets(onSheetFound, onProgress: null, CancellationToken);
+
+    public IReadOnlyList<SheetInfo> ScanSheets(CancellationToken cancellationToken)
+        => ScanSheets(onSheetFound: null, onProgress: null, cancellationToken);
+
+    /// <summary>
+    /// Same as <see cref="ScanSheets(Action{int, string}?)"/>, with cancellation and progress.
+    /// <paramref name="onProgress"/> receives the consumed fraction of content.xml (0..1) after
+    /// each sheet. A cancelled scan leaves nothing cached — the next call starts over.
+    /// </summary>
+    public IReadOnlyList<SheetInfo> ScanSheets(
+        Action<int, string>? onSheetFound,
+        Action<double>? onProgress,
+        CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
         if (_sheets != null)
             return _sheets;
 
-        _sheets = new List<SheetInfo>();
+        var sheets = new List<SheetInfo>();
         using var reader = new CheckpointableXmlReader(_stream, "content.xml");
+        reader.CancellationToken = cancellationToken;
 
         while (reader.Read())
         {
@@ -72,16 +87,40 @@ public class OdsReader : IDisposable, ICheckpointable
                 if (name != null)
                 {
                     byte[] cp = reader.SaveCheckpoint();
-                    _sheets.Add(new SheetInfo(name, cp));
-                    onSheetFound?.Invoke(_sheets.Count, name);
+                    sheets.Add(new SheetInfo(name, cp));
+                    onSheetFound?.Invoke(sheets.Count, name);
                 }
 
                 reader.SkipChildren();
+                onProgress?.Invoke(reader.Progress);
             }
         }
 
+        // Published only when complete: an interrupted scan must not be cached as the sheet list.
+        _sheets = sheets;
         return _sheets;
     }
+
+    /// <summary>
+    /// Applied to every XML pass of this reader (sheet scan, OpenSheet fallback, ReadRow).
+    /// Set it before a long call; a cancelled call throws <see cref="OperationCanceledException"/>
+    /// and the current sheet must be reopened afterwards.
+    /// </summary>
+    public CancellationToken CancellationToken
+    {
+        get => _cancellationToken;
+        set
+        {
+            _cancellationToken = value;
+            if (_reader != null)
+                _reader.CancellationToken = value;
+        }
+    }
+
+    private CancellationToken _cancellationToken;
+
+    private CheckpointableXmlReader NewContentReader() =>
+        new(_stream, "content.xml") { CancellationToken = _cancellationToken };
 
     public IReadOnlyList<string> GetSheetNames()
     {
@@ -116,7 +155,7 @@ public class OdsReader : IDisposable, ICheckpointable
         try
         {
             _reader?.Dispose();
-            _reader = new CheckpointableXmlReader(_stream, "content.xml");
+            _reader = NewContentReader();
             _reader.RestoreCheckpoint(sheets[index].Checkpoint);
             _sheetOpened = true;
             _currentRowIndex = 0;
@@ -127,7 +166,7 @@ public class OdsReader : IDisposable, ICheckpointable
 
         // Fallback: re-read from start, skip to target sheet
         _reader?.Dispose();
-        _reader = new CheckpointableXmlReader(_stream, "content.xml");
+        _reader = NewContentReader();
         _sheetOpened = false;
         _currentRowIndex = 0;
 
@@ -213,7 +252,7 @@ public class OdsReader : IDisposable, ICheckpointable
         byte[] inner = new byte[data.Length - 4];
         Array.Copy(data, 4, inner, 0, inner.Length);
         _reader?.Dispose();
-        _reader = new CheckpointableXmlReader(_stream, "content.xml");
+        _reader = NewContentReader();
         _reader.RestoreCheckpoint(inner);
         _sheetOpened = true;
     }
@@ -308,7 +347,10 @@ public class OdsReader : IDisposable, ICheckpointable
 
     private string ReadTextParagraph()
     {
-        var sb = new System.Text.StringBuilder();
+        // Typical paragraph is a single text node: return it as is, concatenate only when needed.
+        string? single = null;
+        bool multiple = false;
+        _textBuffer.Clear();
         int pDepth = _reader!.Depth;
 
         while (_reader.Read())
@@ -317,11 +359,27 @@ public class OdsReader : IDisposable, ICheckpointable
                 break;
 
             if (_reader.NodeKind == XmlNodeKind.Text)
-                sb.Append(_reader.Value);
+            {
+                if (!multiple && single == null)
+                {
+                    single = _reader.Value;
+                    continue;
+                }
+                if (!multiple)
+                {
+                    _textBuffer.Append(single);
+                    multiple = true;
+                }
+                _textBuffer.Append(_reader.Value);
+            }
         }
 
-        return sb.ToString();
+        if (multiple)
+            return _textBuffer.ToString();
+        return single ?? string.Empty;
     }
+
+    private readonly System.Text.StringBuilder _textBuffer = new();
 
     // ── Helpers ──
 

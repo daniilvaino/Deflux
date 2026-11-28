@@ -89,6 +89,18 @@ while (reader.ReadRow(out Row row))
 }
 ```
 
+Long passes can be cancelled. The token is checked every ~8 KB of decompressed XML; an
+interrupted `ScanSheets()` caches nothing, so the next call starts over:
+
+```csharp
+var sheets = reader.ScanSheets(
+    onSheetFound: (n, name) => Console.WriteLine($"#{n} {name}"),
+    onProgress: fraction => Console.WriteLine($"{fraction:P0}"),   // share of content.xml consumed
+    cancellationToken: ct);
+
+reader.CancellationToken = ct;   // applies to OpenSheet() fallback and ReadRow() as well
+```
+
 ### Low-level XML — read any entry from any ZIP
 
 ```csharp
